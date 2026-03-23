@@ -5,6 +5,13 @@ Ein Tool, viele KIs: Gemini, Groq, Cerebras, Mistral, OpenRouter, GitHub Models,
 
 import sys
 import os
+
+# Windows-Encoding auf UTF-8 setzen
+if sys.platform == "win32":
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+
 from dotenv import load_dotenv
 from rich.console import Console
 from rich.table import Table
@@ -79,6 +86,7 @@ def show_help():
   [bold]/ki [Nr][/bold]          Provider per Nummer waehlen (z.B. /ki 1)
   [bold]/liste[/bold]            Alle Provider anzeigen
   [bold]/vergleich[/bold]        Frage an ALLE verfuegbaren KIs senden
+  [bold]/diskussion [Thema][/bold] KIs diskutieren automatisch miteinander
   [bold]/neu[/bold]              Chat-Verlauf loeschen
   [bold]/keys[/bold]             API-Key Einrichtung anzeigen
   [bold]/hilfe[/bold]            Diese Hilfe anzeigen
@@ -209,6 +217,112 @@ def chat(user_input):
             )
 
 
+def discussion_mode(topic, rounds=3):
+    """KIs diskutieren automatisch miteinander ueber ein Thema"""
+    available = get_available_providers()
+
+    # Provider vorher testen — nur die nehmen, die wirklich antworten
+    participants = []
+    for k in available:
+        if k == "ollama":
+            continue
+        try:
+            test_msg = [{"role": "user", "content": "Sage nur: ok"}]
+            send_message(k, test_msg, stream=False)
+            participants.append(k)
+            console.print(f"  [green]{PROVIDERS[k]['name']}... bereit[/green]")
+        except Exception:
+            console.print(f"  [red]{PROVIDERS[k]['name']}... nicht erreichbar, uebersprungen[/red]")
+
+    if len(participants) < 2:
+        console.print("[red]Mindestens 2 Provider noetig fuer eine Diskussion.[/red]")
+        return
+
+    console.print(Panel(
+        f"[bold cyan]Diskussion: {topic}[/bold cyan]\n"
+        f"Teilnehmer: {', '.join(PROVIDERS[p]['name'] for p in participants)}\n"
+        f"Runden: {rounds}\n"
+        f"[dim]Strg+C zum Abbrechen[/dim]",
+        border_style="cyan",
+    ))
+
+    # Gesamter Diskussionsverlauf
+    discussion_log = []
+
+    for round_num in range(1, rounds + 1):
+        console.print(f"\n[bold yellow]--- Runde {round_num} von {rounds} ---[/bold yellow]\n")
+
+        for provider_key in participants:
+            name = PROVIDERS[provider_key]["name"]
+
+            # System-Prompt fuer die Diskussion
+            system_msg = (
+                f"Du bist {name} und nimmst an einer KI-Diskussion teil. "
+                f"Das Thema ist: \"{topic}\". "
+                f"Antworte kurz und praegnant (max 3-4 Saetze). "
+                f"Beziehe dich auf vorherige Beitraege wenn vorhanden. "
+                f"Bringe eine eigene Perspektive ein, wiederhole nicht einfach."
+            )
+
+            # Bisherigen Verlauf als Kontext mitgeben
+            if discussion_log:
+                context = "\n\n".join(
+                    f"{entry['name']}: {entry['text']}" for entry in discussion_log
+                )
+                user_msg = f"Bisherige Diskussion:\n\n{context}\n\nDein Beitrag:"
+            else:
+                user_msg = f"Starte die Diskussion zum Thema: {topic}"
+
+            messages = [
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": user_msg},
+            ]
+
+            console.print(f"[bold green]{name}:[/bold green]")
+
+            try:
+                # Streaming-Antwort
+                stream = send_message(provider_key, messages, stream=True)
+                full_response = ""
+
+                for chunk in stream:
+                    if chunk.choices and chunk.choices[0].delta.content:
+                        text = chunk.choices[0].delta.content
+                        full_response += text
+                        console.print(text, end="")
+
+                console.print("\n")
+
+                discussion_log.append({"name": name, "provider": provider_key, "text": full_response})
+
+            except Exception as e:
+                console.print(f"[red]  Fehler: {e}[/red]\n")
+
+    # Zusammenfassung am Ende
+    console.print("[bold yellow]--- Zusammenfassung ---[/bold yellow]\n")
+
+    # Provider fuer Zusammenfassung: den nehmen der am wenigsten genutzt wurde
+    summary_provider = participants[-1]
+    summary_name = PROVIDERS[summary_provider]["name"]
+    context = "\n\n".join(f"{entry['name']}: {entry['text']}" for entry in discussion_log)
+
+    summary_messages = [
+        {"role": "system", "content": "Fasse die folgende KI-Diskussion neutral und kurz zusammen. Was waren die Hauptpunkte? Wo waren sich die KIs einig, wo nicht?"},
+        {"role": "user", "content": f"Thema: {topic}\n\n{context}"},
+    ]
+
+    console.print(f"[dim]Zusammenfassung von {summary_name}:[/dim]")
+
+    try:
+        stream = send_message(summary_provider, summary_messages, stream=True)
+        for chunk in stream:
+            if chunk.choices and chunk.choices[0].delta.content:
+                console.print(chunk.choices[0].delta.content, end="")
+        console.print("\n")
+    except Exception as e:
+        console.print(f"[red]Zusammenfassung fehlgeschlagen: {e}[/red]")
+
+
 def compare_mode(user_input):
     """Sendet die Frage an alle verfuegbaren Provider"""
     available = get_available_providers()
@@ -292,6 +406,13 @@ def main():
             elif lower_input == "/vergleich" or lower_input == "/compare":
                 compare_next = True
                 console.print("[cyan]Vergleichsmodus aktiv. Naechste Frage geht an alle KIs.[/cyan]")
+
+            elif lower_input.startswith("/diskussion ") or lower_input.startswith("/discuss "):
+                topic = user_input.split(" ", 1)[1].strip()
+                if topic:
+                    discussion_mode(topic)
+                else:
+                    console.print("[red]Bitte Thema angeben: /diskussion [Thema][/red]")
 
             elif lower_input.startswith("/"):
                 console.print(f"[red]Unbekannter Befehl: {user_input}[/red]")
